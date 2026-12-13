@@ -147,7 +147,7 @@ person in the web UI, or filed by a client in a repo not yet on the ledger.
 3. If there are candidates, the producer decides: `attach` to one, or `mint`. The CLI asks a person; an agent follows its rule (design
    section 9); pr-gate's lifecycle mints, because a finding already has its own identity (Q12).
 4. `mint`. Then file the GitHub issue, carrying both marks, *unless* the observation already names one.
-5. `link { key, reference: gh#N, rel: "same", marker }`, the issue's identity reference, as the key's primary GitHub record.
+5. `link { key, reference: gh#N, rel: "same", marker, expect }`, the issue's identity reference, as the key's primary GitHub record.
 
 Each step is journalled before the next. A crash between 4 and 5 is recovered by the exact-marker search of design section 5 step 2 (which
 lists recent labelled issues as well, to cover search-index lag), so the retry links the issue it finds instead of filing again.
@@ -159,7 +159,7 @@ lists recent labelled issues as well, to cover search-index lag), so the retry l
 3. **Grant nothing.** No claim is taken: claims live only in the relay, which is down. The work may proceed (as in section 8 of pr-gate's
    shared-store design, the round never stalls on the network), but it proceeds unclaimed and the journal says so.
 4. **On reconnect**, `td2do sync` (or the next ledger call) replays every pending journal entry in order: the original `observe`
-   unchanged, then `addRef { marker, gh#N, rel: "same" }`, then `mint`, which mints or attaches by look-up; then it adds the `td2do-key`
+   unchanged (which returns its `rev`), then `addRef { marker, gh#N, rel: "same", expect }`, then `mint { marker, expect }`, which mints or attaches by look-up; then it adds the `td2do-key`
    mark to the issue body. From then on GitHub is the secondary record.
 
 ### 6.3 Independent offline filings
@@ -247,7 +247,7 @@ Each observation carries an append-only **disposition history**:
 
 ```
 { at, principal, runtime,
-  disposition: "pending" | "minted" | "attached" | "split" | "detached",
+  disposition: "pending" | "minted" | "attached" | "split" | "detached" | "merged" | "unmerged",
   key?, from?,                                  // from: the key it left, for split and detached
   via: "marker" | "reference" | "attach" | "merge" | "split" | "mint",
   evidence: { reference?, candidates?, note? }, // what the decision rested on: the matching reference, the candidates shown
@@ -269,9 +269,12 @@ A correction (`attach`, `split`, `detach`, `merge`, `unmerge`) can overtake a wr
 `M5` on `relay:1` and is about to link its issue there, or a gate that holds a historical `fileDone` naming `relay:1`. So:
 
 - **Every observation has a binding revision**, `rev`: the number of entries in its disposition history. `observe`, `byMarker` and `get`
-  return `{ key, rev }` for each observation.
-- **Every op that changes a binding, or writes on the strength of one, carries `expect: { key, rev }`**: `attach`, `detach`, `split` (one
-  `expect` per moved observation), and `addRef`, `link` and `note` whenever they name a marker. The ledger compares it with the
+  return `{ key, rev }` for each observation; a pending observation has `key: null`. `merge` and `unmerge` append one entry
+  to each observation they move, so they raise its `rev` too.
+- **Every op that changes a binding, or writes on the strength of one, carries `expect: { key, rev }`**: `mint`, `attach`, `detach`, `split`
+  (one `expect` per moved observation), and `addRef`, `link` and `note` whenever they name a marker. For a pending observation `expect` is
+  `{ key: null, rev }`. `merge` needs none per observation: it is guarded by the claim on `from` (section 6.3), and the entries it
+  appends make any writer still holding `from`'s binding fail its own check. The ledger compares it with the
   observation's current binding in the same step as the write. On a mismatch it answers **`409 stale`** with the current disposition and
   writes nothing. A delayed mutation is therefore rejected by revision, not by time, and the writer learns where the finding went.
 - **Replay needs no `expect`**: a replayed `observe` writes nothing (section 4.3), so it can only report the current binding.
@@ -327,8 +330,8 @@ Proposed for item 1.2. All are `POST` with `{ op, ... }` on one repo-scoped rout
 
 | Op | Needs | Does |
 | --- | --- | --- |
-| `observe { marker, observation }` | operate | Records the observation once (section 4.3). Answers `{ observationId, key?, candidates }`; `key` only when the marker or a reference already resolves. |
-| `mint { marker }` | operate | Look-up first (section 5); else a new key. Idempotent per marker. |
+| `observe { marker, observation }` | operate | Records the observation once (section 4.3). Answers `{ observationId, key, rev, candidates }`, `key` null while pending; `key` only when the marker or a reference already resolves. |
+| `mint { marker, expect }` | operate | Look-up first (section 5); else a new key. Idempotent per marker. |
 | `attach { marker, key, expect }` | operate | Attaches an observation to an existing key; logged as an identity decision. |
 | `link { key, reference, marker?, expect? }` / `retract { key, reference, reason }` | operate | Section 7.1; `expect` is required with `marker` (section 7.5). |
 | `note { key, text }`, `setState { key, state }`, `setTitle` | operate | Section 8.3. |
@@ -354,7 +357,7 @@ journal.
 | --- | --- | --- |
 | 1. Outage, lost replies | A runs `td2do track src/net.rs:10` and journals marker `M1`. The relay **records A's `observe` and the reply is lost**; from then on it answers 503. A falls back: it finds no marked issue and files one; the fake GitHub **creates issue #1 and drops the response** (connection reset). | GitHub holds exactly one issue (#1), carrying `td2do-sub: M1`. A's journal holds `M1` with `ledger: unconfirmed` and no issue number. The ledger holds observation `M1`, `pending`, with no references and no key. No claim exists. |
 | 2. Retry while still down | A runs the same command again. | The exact-marker search finds #1 (through the recent-issues listing, as search is stale in the fake). **Still one issue.** The TODO reads `TODO(gh#1): retry on 429`. A holds no claim. |
-| 3. Reconnect | The relay comes back. A runs `td2do sync`: it replays `observe` for `M1` unchanged, then `addRef { M1, gh:acme/widgets#1, same }`, then `mint`. The harness drops the ledger's reply to `mint` once, and A's sync retries. | `observe` answers the observation recorded in step 1, not `409`. Exactly **one key**, `relay:1`, with references `gh:acme/widgets#1` and the TODO location, and one observation (`M1`, principal `client-a`). Issue #1's body now carries `td2do-key: relay:1`. A second `td2do sync` changes nothing: same key, no new reference, no new log entry, still one issue. |
+| 3. Reconnect | The relay comes back. A runs `td2do sync`: it replays `observe` for `M1` unchanged, then `addRef { M1, gh:acme/widgets#1, same, expect: { null, 1 } }`, then `mint { M1, expect: { null, 1 } }`. The harness drops the ledger's reply to `mint` once, and A's sync retries. | `observe` answers the observation recorded in step 1, not `409`. Exactly **one key**, `relay:1`, with references `gh:acme/widgets#1` and the TODO location, and one observation (`M1`, principal `client-a`). Issue #1's body now carries `td2do-key: relay:1`. A second `td2do sync` changes nothing: same key, no new reference, no new log entry, still one issue. |
 | 4. Second checkout | B, with no journal, runs `td2do show gh#1` and `td2do find retry 429`. | Both resolve to `relay:1`, showing its observation, its references (issue, TODO location, commit) and that it is unclaimed. B learned this only from the ledger and GitHub, not from A. |
 | 5. Two claims at once | A and B each send `claim { ref: "relay:1" }` to the work board at the same instant, with their own secrets. | Exactly one answers 200 with `token: 1`; the other answers **423** naming that holder. `get relay:1` shows one current holder. |
 | 6. External echo | A third producer (the harness, as `client-b`) observes `kind: "echo"`, marker `M3`, `refs` `jira:PLZG-900` and `gh:acme/widgets#1`, both `rel: "same"`, as a Jira–GitHub integration would produce. | Still one key: `relay:1` gains the reference `jira:PLZG-900`. No new key, no new GitHub issue, no Jira write by the ledger. |
@@ -362,7 +365,7 @@ journal.
 | 8. A distinct defect under the broad ticket | A observes "the 429 retry also swallows 503s" at `src/net.rs:31`, marker `M5`, with `refs: [{ rel: "related", gh:acme/widgets#1 }]`: it cites issue #1 as context. | `observe` lists `relay:1` as a candidate and **does not attach**: a `related` reference is not identity. `M5` is `pending`. |
 | 9. A mistaken match, reversed | A person (as `client-a`) wrongly runs `attach { marker: M5, key: relay:1 }`. Then `client-b` runs `split { key: relay:1, observations: [M5], reason: "distinct defect" }`. | After `attach`: `relay:1` lists `M1` and `M5`. After `split`: a new key `relay:3` holds `M5`; `relay:1` holds `M1` and `M3`, still lists `M5` as `split → relay:3`, and keeps all its references; issue #1 is untouched. `byMarker M5` returns its full history: `pending` (with the candidates shown), `attached` to `relay:1` (via `attach`, `client-a`), `split` to `relay:3` (`client-b`, the reason). Neither `M1` nor `M5` lost any field. |
 | 10. A retry is not a new finding | A resends its original `observe` for `M5` (a lost reply from step 8, replayed). | The same `observationId`; the answer gives the current disposition, `relay:3`, and says it changed since the first reply. No new observation, key, history entry or GitHub issue. |
-| 11. A stale writer, then the owed filing | A, still holding the binding it saw after step 9 (`relay:1`, rev 2), sends `link { key: relay:1, reference: gh:acme/widgets#9, marker: M5, expect: { relay:1, 2 } }`. Then A reads `byMarker M5`, files issue #3 for `relay:3` with both marks, and links it with `expect: { relay:3, 3 }`; the fake GitHub drops that reply once and A retries. | The stale `link` answers **`409 stale`** with `relay:3`, rev 3, and writes nothing: `relay:1` is unchanged. Exactly one new issue, #3, carries `td2do-sub: M5` and `td2do-key: relay:3`; the retry finds it by its marks. `relay:3` has `gh:acme/widgets#3` as its one primary issue. `M5` still has one observation and no new history entry. |
+| 11. A stale writer, then the owed filing | A, still holding the binding it saw after the `attach` in step 9 and before the `split` (`relay:1`, rev 2), sends `link { key: relay:1, reference: gh:acme/widgets#9, marker: M5, expect: { relay:1, 2 } }`. Then A reads `byMarker M5`, files issue #3 for `relay:3` with both marks, and links it with `expect: { relay:3, 3 }`; the fake GitHub drops that reply once and A retries. | The stale `link` answers **`409 stale`** with `relay:3`, rev 3, and writes nothing: `relay:1` is unchanged. Exactly one new issue, #3, carries `td2do-sub: M5` and `td2do-key: relay:3`; the retry finds it by its marks. `relay:3` has `gh:acme/widgets#3` as its one primary issue. `M5` still has one observation and no new history entry. |
 
 The test also asserts, across the whole run: GitHub ends with exactly three issues, one primary issue per key; the ledger with exactly three keys and four observations (`M1`, `M3`, `M4`, `M5`; none from retries); every
 observation's history ends at its current key; every write in the
