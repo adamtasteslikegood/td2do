@@ -114,6 +114,12 @@ The relay adds `principal` (from the Access JWT), `runtime` (as the producer sta
 `mint` and `attach` are idempotent in the same way: the same marker minting again gets the same key, and a marker already attached
 answers with its key, whichever op is retried. A lost reply on any op is therefore recovered by sending it again with the journal's marker.
 
+**The journal keeps the observation exactly as first sent**, and a replay sends those bytes, never an edited copy. Anything the producer
+learns afterwards (above all the GitHub issue it filed while the ledger was silent) goes through `addRef { marker, reference, rel }`, which
+appends a reference to the observation, is idempotent per `(marker, reference)`, and is allowed whatever the observation's disposition.
+Look-up before minting (section 5) reads the observation's original references and the added ones alike. So a client cannot tell, and
+need not, whether an `observe` whose reply it lost was recorded: it replays it, then adds what it learned.
+
 ## 5. The canonical key
 
 - **Minted only by the ledger**, inside one atomic step of the per-repo object that also records the marker, so two retries of one marker
@@ -152,9 +158,9 @@ lists recent labelled issues as well, to cover search-index lag), so the retry l
 2. Exact-marker search on GitHub; if nothing, file the issue with the `td2do-sub` mark (no key mark yet). Write `gh#N` into the TODO as today.
 3. **Grant nothing.** No claim is taken: claims live only in the relay, which is down. The work may proceed (as in section 8 of pr-gate's
    shared-store design, the round never stalls on the network), but it proceeds unclaimed and the journal says so.
-4. **On reconnect**, `td2do sync` (or the next ledger call) replays every pending journal entry in order:
-   `observe` with `refs: [{ rel: "same", gh#N }]`, which mints or attaches by look-up,
-   then adds the `td2do-key` mark to the issue body. From then on GitHub is the secondary record.
+4. **On reconnect**, `td2do sync` (or the next ledger call) replays every pending journal entry in order: the original `observe`
+   unchanged, then `addRef { marker, gh#N, rel: "same" }`, then `mint`, which mints or attaches by look-up; then it adds the `td2do-key`
+   mark to the issue body. From then on GitHub is the secondary record.
 
 ### 6.3 Independent offline filings
 
@@ -163,14 +169,27 @@ because nothing proves they are one. The ledger:
 
 - returns each as a candidate of the other (same fingerprint or close title), so `td2do sync` and `td2do check --online` list them;
 - never merges them on its own. `merge { from, into, reason }` is an explicit op by a principal with `operate` on the repo: `from` becomes
-  `merged → into`, keeps every observation and reference (its identity references now resolve to `into`), and still resolves (to `into`). A merge is not undone silently; `unmerge` is admin.
+  `merged → into`, keeps every observation and reference (its identity references now resolve to `into`), and still resolves (to `into`).
+  A merge is not undone silently; `unmerge` is admin.
+- **never merges a key someone else is working on.** The work board knows nothing of merges (section 8.2), so a merge drains the source
+  key's claim first:
+  1. the merging client claims `from` on the work board. A live claim held by anyone else answers `423`, and the merge waits until that
+     holder releases or its lease lapses; two holders can therefore never be renewing `from` and `into` as one piece of work;
+  2. `merge` carries the client's claim `token` and secret for `from`. The ledger object, inside the relay Worker, reads `from`'s claim from
+     the board and refuses (`409`) unless it is live and held by the caller's principal with that token;
+  3. the client then releases `from`'s claim as `abandoned` with the text `merged into <into>`, adds its last checkpoint to `into` as a
+     `claim-checkpoint` reference, and claims `into` if it means to go on working.
+  After a merge, every td2do client resolves a key through the ledger before claiming it and claims only the surviving key (Q11). A client
+  that skips that step could still claim the merged alias on the unchanged board; Q11's option (b) is what would close that gap in the relay.
 - never closes a GitHub issue (design section 5's stance). The duplicate issue gets one comment naming the surviving key and issue.
 
 ### 6.4 Issues opened by hand
 
-An issue with no mark is observed by whoever meets it first: `td2do sync` lists open issues with the configured label that no key references
-and observes each with `kind: "manual"`, marker `td2do:gh-<repo id>-<issue number>` (stable, so two checkouts syncing at once make one
-observation and one key, not two). A TODO already pointing at `gh#N` resolves to that key by reference look-up.
+An issue with no mark is observed by whoever meets it: `td2do sync` lists open issues with the configured label that no key references
+and observes each with `kind: "manual"`, its own random marker as for any submission, and the issue as a `rel: "same"` reference. Two
+checkouts syncing at once, under different principals, make **two observations and one key**: the first `mint` makes the key and takes the
+issue as its identity reference, and the second `mint`'s look-up finds it there and attaches, in the object's single-threaded step. If the
+first client stops between `observe` and `mint`, the second still completes the import, and the first's later `mint` attaches too. A TODO already pointing at `gh#N` resolves to that key by reference look-up.
 
 ## 7. References, candidates and identity
 
@@ -249,7 +268,7 @@ Each observation carries an append-only **disposition history**:
 ### 8.1 The relay's grants are the only access control
 
 Every ledger op goes through the relay's Worker: an Access JWT, then the caller's preset for the repo from `GrantStore`. `read` reads
-(`get`, `byRef`, `byMarker`, `search`, `list`); `operate` writes (`observe`, `mint`, `attach`, `link`, `retract`, `note`, `setState`,
+(`get`, `byRef`, `byMarker`, `search`, `list`); `operate` writes (`observe`, `addRef`, `mint`, `attach`, `link`, `retract`, `note`, `setState`,
 `setTitle`, `merge`, `split`, `detach`); admin (`ADMINS`) only `unmerge` and `deleteObservation`. There is no ledger-specific grant, token or allow-list. Enrolling a repo
 is granting principals on it (Q7).
 
@@ -292,7 +311,8 @@ Proposed for item 1.2. All are `POST` with `{ op, ... }` on one repo-scoped rout
 | `attach { marker, key }` | operate | Attaches an observation to an existing key; logged as an identity decision. |
 | `link { key, reference }` / `retract { key, reference, reason }` | operate | Section 7.1. |
 | `note { key, text }`, `setState { key, state }`, `setTitle` | operate | Section 8.3. |
-| `merge { from, into, reason }` | operate | Section 6.3. |
+| `merge { from, into, reason, token, secret }` | operate | Section 6.3: only by the live holder of `from`'s claim. |
+| `addRef { marker, reference, rel }` | operate | Section 4.3: a reference learned after the observation was sent. |
 | `split { key, observations, reason }` | operate | Section 7.3: the observations leave `key` for a new key, minted in the same step. |
 | `detach { marker, reason }` | operate | Section 7.4: back to `pending`, history kept. |
 | `unmerge`, `deleteObservation` | admin | Repairs, logged. |
@@ -311,9 +331,9 @@ journal.
 
 | Step | Action | Must hold afterwards |
 | --- | --- | --- |
-| 1. Outage, lost reply | The relay answers 503 to A. A runs `td2do track src/net.rs:10`. It journals marker `M1`, finds no marked issue, and files one; the fake GitHub **creates issue #1 and drops the response** (connection reset). | GitHub holds exactly one issue (#1), carrying `td2do-sub: M1`. A's journal holds `M1` with `ledger: unconfirmed` and no issue number. The ledger holds nothing. No claim exists. |
+| 1. Outage, lost replies | A runs `td2do track src/net.rs:10` and journals marker `M1`. The relay **records A's `observe` and the reply is lost**; from then on it answers 503. A falls back: it finds no marked issue and files one; the fake GitHub **creates issue #1 and drops the response** (connection reset). | GitHub holds exactly one issue (#1), carrying `td2do-sub: M1`. A's journal holds `M1` with `ledger: unconfirmed` and no issue number. The ledger holds observation `M1`, `pending`, with no references and no key. No claim exists. |
 | 2. Retry while still down | A runs the same command again. | The exact-marker search finds #1 (through the recent-issues listing, as search is stale in the fake). **Still one issue.** The TODO reads `TODO(gh#1): retry on 429`. A holds no claim. |
-| 3. Reconnect | The relay comes back. A runs `td2do sync`. Then the harness drops the ledger's reply to `mint` once, and A's sync retries. | Exactly **one key**, `relay:1`, with references `gh:acme/widgets#1` and the TODO location, and one observation (`M1`, principal `client-a`). Issue #1's body now carries `td2do-key: relay:1`. A second `td2do sync` changes nothing: same key, no new reference, no new log entry, still one issue. |
+| 3. Reconnect | The relay comes back. A runs `td2do sync`: it replays `observe` for `M1` unchanged, then `addRef { M1, gh:acme/widgets#1, same }`, then `mint`. The harness drops the ledger's reply to `mint` once, and A's sync retries. | `observe` answers the observation recorded in step 1, not `409`. Exactly **one key**, `relay:1`, with references `gh:acme/widgets#1` and the TODO location, and one observation (`M1`, principal `client-a`). Issue #1's body now carries `td2do-key: relay:1`. A second `td2do sync` changes nothing: same key, no new reference, no new log entry, still one issue. |
 | 4. Second checkout | B, with no journal, runs `td2do show gh#1` and `td2do find retry 429`. | Both resolve to `relay:1`, showing its observation, its references (issue, TODO location, commit) and that it is unclaimed. B learned this only from the ledger and GitHub, not from A. |
 | 5. Two claims at once | A and B each send `claim { ref: "relay:1" }` to the work board at the same instant, with their own secrets. | Exactly one answers 200 with `token: 1`; the other answers **423** naming that holder. `get relay:1` shows one current holder. |
 | 6. External echo | A third producer (the harness, as `client-b`) observes `kind: "echo"`, marker `M3`, `refs` `jira:PLZG-900` and `gh:acme/widgets#1`, both `rel: "same"`, as a Jira–GitHub integration would produce. | Still one key: `relay:1` gains the reference `jira:PLZG-900`. No new key, no new GitHub issue, no Jira write by the ledger. |
@@ -327,7 +347,18 @@ part of this test); the ledger with exactly three keys and four observations (`M
 observation's history ends at its current key; every write in the
 ledger's log names a principal that holds `operate` on the repo; no ledger op ever returned a holder that the work board did not hold.
 
-Item 1.2 is done when this test passes in td2do's CI, against the conformance suite td2do owns (section 11) rather than one implementation's internals.
+Two further conformance cases run beside it, each from an empty ledger:
+
+- **Two principals import one hand-opened issue.** Issue #7 exists on GitHub with no mark. `client-a` and `client-b` each run `td2do sync`
+  at once; then, in a second run, `client-a` is stopped between `observe` and `mint` and `client-b` syncs alone. Each run ends with exactly
+  one key holding `gh:acme/widgets#7` as its identity reference, one observation per principal that synced, no `409`, and a later `mint`
+  from the stopped client attaching to that key.
+- **Merging a key someone is working on.** `relay:1` and `relay:2` are duplicates; `client-b` holds a live claim on `relay:2`. `client-a`'s
+  claim of `relay:2` answers `423`, and a `merge` without a live claim on `relay:2` answers `409`. After `client-b` releases, `client-a`
+  claims `relay:2`, merges it into `relay:1` with that token, and releases it as `abandoned`. Afterwards `get relay:2` resolves to
+  `relay:1`, the board shows no live claim on `relay:2`, and `td2do claim relay:2` claims `relay:1`.
+
+Item 1.2 is done when this test and these two cases pass in td2do's CI, against the conformance suite td2do owns (section 11) rather than one implementation's internals.
 
 ## 10. Questions for the owner
 
@@ -345,7 +376,7 @@ Each has a recommendation; none is decided here.
 | Q8 | **Retention.** | Forever; or 90 days after `closed`. | **Forever** for keys and references (they are small, and a key must never be reissued); bounded note text and a capped log per key. |
 | Q9 | **Who may merge two keys.** | `operate`; admin only. | **`operate`**, logged and reversible by admin `unmerge`; admin-only would put every duplicate on Adam. |
 | Q10 | **Who looks for echoes in Jira and Linear** before minting (`D-044`). | (a) Producers report what they see (branch keys, integration links on the GitHub issue); the ledger only matches. (b) The ledger queries Jira and Linear itself. | **(a).** (b) gives the relay tracker credentials and drifts toward a second synchroniser. |
-| Q11 | **Must a work claim's ref be a minted key?** | (a) No relay change: clients claim only keys they resolved. (b) The board checks the ledger before a claim. | **(a) for 1.2.** (b) couples two objects in one request for a rule clients already keep. |
+| Q11 | **Must a work claim's ref be a live, unmerged key?** | (a) No `WorkBoard` change: clients resolve a key before claiming it, and `merge` drains the source claim (section 6.3). (b) The board asks the ledger before a claim, and refuses a merged alias. | **(a) for 1.2**, because it leaves the board as built. The cost: a client that skips resolution could claim a merged alias. Take (b) if a producer outside td2do's clients claims keys. |
 | Q12 | **pr-gate's per-lifecycle filing ledger** once item 1.3 files through the ledger. | Keep it as the marker source; retire it. | **Keep it.** Its key is the finding's marker, and `fileDone`'s result gains the ledger key. Policy stays in pr-gate. |
 | Q13 | **Which relay hosts it first.** | The development deploy `pr-lifecycle-relay-dev`; a new production deploy. | **The development deploy**, after Adam confirms (R108); the deployed revision is recorded beside it, since today's deploy is a one-version upload from 2026-11-13. |
 
