@@ -209,7 +209,8 @@ kept while their issue is open, and for 90 days after it closes. The relay adapt
 issue, and falls back to the GitHub adapter after the same 5 s timeout the relay design uses. The repo opts in through the same
 `sharedStore` entry in `.github/pr-gate.json`, so there is one setting for both tools.
 
-Adam ruled it a later wave (decision 5); it needs its own design pass against the relay as built.
+Adam ruled it a later wave (decision 5); it needs its own design pass against the relay as built. That design is proposed in
+[the ledger spec](2026-12-13-td2do-ledger-design.md), for Adam's approval.
 
 ## 11. Configuration
 
