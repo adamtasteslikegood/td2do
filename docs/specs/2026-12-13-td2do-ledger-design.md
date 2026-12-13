@@ -263,6 +263,27 @@ Each observation carries an append-only **disposition history**:
   sighting. A *new* sighting of the same defect by another producer is a new observation with its own marker, attached by one of the three
   reasons of section 7.3.
 
+### 7.5 After a correction: stale writers and the owed filing
+
+A correction (`attach`, `split`, `detach`, `merge`, `unmerge`) can overtake a writer that read the old binding: a checkout that saw
+`M5` on `relay:1` and is about to link its issue there, or a gate that holds a historical `fileDone` naming `relay:1`. So:
+
+- **Every observation has a binding revision**, `rev`: the number of entries in its disposition history. `observe`, `byMarker` and `get`
+  return `{ key, rev }` for each observation.
+- **Every op that changes a binding, or writes on the strength of one, carries `expect: { key, rev }`**: `attach`, `detach`, `split` (one
+  `expect` per moved observation), and `addRef`, `link` and `note` whenever they name a marker. The ledger compares it with the
+  observation's current binding in the same step as the write. On a mismatch it answers **`409 stale`** with the current disposition and
+  writes nothing. A delayed mutation is therefore rejected by revision, not by time, and the writer learns where the finding went.
+- **Replay needs no `expect`**: a replayed `observe` writes nothing (section 4.3), so it can only report the current binding.
+- **The filing a correction leaves owed is a continuation, not a new finding.** After `split`, `relay:3` holds `M5` and no GitHub issue.
+  Whoever files it (Q14) runs section 6.1 steps 4 and 5 for the **same marker**, `M5`, under `expect: { key: relay:3, rev }`: the issue
+  carries `td2do-sub: M5` and `td2do-key: relay:3`, a lost reply is recovered by the exact search for both marks, and no observation is
+  added. A key holds at most one primary GitHub issue: a second `link` of a `same` GitHub issue to a key that has one answers `409` with the
+  first, and the extra issue is reported, never closed by the tool.
+- **A producer's own records are history.** pr-gate's `fileDone` is terminal and stays what it was (`lifecycle.ts`, `fileDone` and
+  `fileAdopt`). The current binding of a finding is the ledger's `byMarker` answer. Before any write that names a key (a PR record, a comment,
+  a `link`), a producer reads it and sends its `rev` as `expect`.
+
 ## 8. Claims, grants and recorded state
 
 ### 8.1 The relay's grants are the only access control
@@ -308,13 +329,13 @@ Proposed for item 1.2. All are `POST` with `{ op, ... }` on one repo-scoped rout
 | --- | --- | --- |
 | `observe { marker, observation }` | operate | Records the observation once (section 4.3). Answers `{ observationId, key?, candidates }`; `key` only when the marker or a reference already resolves. |
 | `mint { marker }` | operate | Look-up first (section 5); else a new key. Idempotent per marker. |
-| `attach { marker, key }` | operate | Attaches an observation to an existing key; logged as an identity decision. |
-| `link { key, reference }` / `retract { key, reference, reason }` | operate | Section 7.1. |
+| `attach { marker, key, expect }` | operate | Attaches an observation to an existing key; logged as an identity decision. |
+| `link { key, reference, marker?, expect? }` / `retract { key, reference, reason }` | operate | Section 7.1; `expect` is required with `marker` (section 7.5). |
 | `note { key, text }`, `setState { key, state }`, `setTitle` | operate | Section 8.3. |
 | `merge { from, into, reason, token, secret }` | operate | Section 6.3: only by the live holder of `from`'s claim. |
-| `addRef { marker, reference, rel }` | operate | Section 4.3: a reference learned after the observation was sent. |
-| `split { key, observations, reason }` | operate | Section 7.3: the observations leave `key` for a new key, minted in the same step. |
-| `detach { marker, reason }` | operate | Section 7.4: back to `pending`, history kept. |
+| `addRef { marker, reference, rel, expect }` | operate | Section 4.3: a reference learned after the observation was sent. |
+| `split { key, observations, reason, expect }` | operate | Section 7.3: the observations leave `key` for a new key, minted in the same step. |
+| `detach { marker, reason, expect }` | operate | Section 7.4: back to `pending`, history kept. |
 | `unmerge`, `deleteObservation` | admin | Repairs, logged. |
 | `get { key }`, `byRef { reference }`, `byMarker { marker }` | read | One entry (merged keys resolve to their target, and say so). |
 | `search { words }`, `list { state? }` | read | For `td2do find` and `list --online`. |
@@ -341,9 +362,9 @@ journal.
 | 8. A distinct defect under the broad ticket | A observes "the 429 retry also swallows 503s" at `src/net.rs:31`, marker `M5`, with `refs: [{ rel: "related", gh:acme/widgets#1 }]`: it cites issue #1 as context. | `observe` lists `relay:1` as a candidate and **does not attach**: a `related` reference is not identity. `M5` is `pending`. |
 | 9. A mistaken match, reversed | A person (as `client-a`) wrongly runs `attach { marker: M5, key: relay:1 }`. Then `client-b` runs `split { key: relay:1, observations: [M5], reason: "distinct defect" }`. | After `attach`: `relay:1` lists `M1` and `M5`. After `split`: a new key `relay:3` holds `M5`; `relay:1` holds `M1` and `M3`, still lists `M5` as `split → relay:3`, and keeps all its references; issue #1 is untouched. `byMarker M5` returns its full history: `pending` (with the candidates shown), `attached` to `relay:1` (via `attach`, `client-a`), `split` to `relay:3` (`client-b`, the reason). Neither `M1` nor `M5` lost any field. |
 | 10. A retry is not a new finding | A resends its original `observe` for `M5` (a lost reply from step 8, replayed). | The same `observationId`; the answer gives the current disposition, `relay:3`, and says it changed since the first reply. No new observation, key, history entry or GitHub issue. |
+| 11. A stale writer, then the owed filing | A, still holding the binding it saw after step 9 (`relay:1`, rev 2), sends `link { key: relay:1, reference: gh:acme/widgets#9, marker: M5, expect: { relay:1, 2 } }`. Then A reads `byMarker M5`, files issue #3 for `relay:3` with both marks, and links it with `expect: { relay:3, 3 }`; the fake GitHub drops that reply once and A retries. | The stale `link` answers **`409 stale`** with `relay:3`, rev 3, and writes nothing: `relay:1` is unchanged. Exactly one new issue, #3, carries `td2do-sub: M5` and `td2do-key: relay:3`; the retry finds it by its marks. `relay:3` has `gh:acme/widgets#3` as its one primary issue. `M5` still has one observation and no new history entry. |
 
-The test also asserts, across the whole run: GitHub ends with exactly two issues (filing one for `relay:3` is the producer's next step, not
-part of this test); the ledger with exactly three keys and four observations (`M1`, `M3`, `M4`, `M5`; none from retries); every
+The test also asserts, across the whole run: GitHub ends with exactly three issues, one primary issue per key; the ledger with exactly three keys and four observations (`M1`, `M3`, `M4`, `M5`; none from retries); every
 observation's history ends at its current key; every write in the
 ledger's log names a principal that holds `operate` on the repo; no ledger op ever returned a holder that the work board did not hold.
 
@@ -379,6 +400,7 @@ Each has a recommendation; none is decided here.
 | Q11 | **Must a work claim's ref be a live, unmerged key?** | (a) No `WorkBoard` change: clients resolve a key before claiming it, and `merge` drains the source claim (section 6.3). (b) The board asks the ledger before a claim, and refuses a merged alias. | **(a) for 1.2**, because it leaves the board as built. The cost: a client that skips resolution could claim a merged alias. Take (b) if a producer outside td2do's clients claims keys. |
 | Q12 | **pr-gate's per-lifecycle filing ledger** once item 1.3 files through the ledger. | Keep it as the marker source; retire it. | **Keep it.** Its key is the finding's marker, and `fileDone`'s result gains the ledger key. Policy stays in pr-gate. |
 | Q13 | **Which relay hosts it first.** | The development deploy `pr-lifecycle-relay-dev`; a new production deploy. | **The development deploy**, after Adam confirms (R108); the deployed revision is recorded beside it, since today's deploy is a one-version upload from 2026-11-13. |
+| Q14 | **Who owes the filing a correction leaves** (section 7.5), such as the GitHub issue for a key made by `split`. | (a) The principal that made the correction files it in the same session. (b) The marker's producer, on its next sync. (c) Anyone with `operate`, from `list { needs: "github" }`, with the one-primary-issue rule settling races. | **(a), with (c) as the sweep.** The corrector has just read both findings and knows why they differ; (b) can wait forever on a producer that has gone; (c) alone makes every sync a filer. For pr-gate, whether the continuation advances its own filing `attempt` is pr-gate's choice (item 1.3); the ledger marker stays the first one either way. |
 
 ## 11. Who owns what
 
