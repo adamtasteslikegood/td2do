@@ -143,11 +143,17 @@ person in the web UI, or filed by a client in a repo not yet on the ledger.
 ### 6.1 Filing when the ledger answers
 
 1. Journal the marker and observation (section 4.1).
-2. `observe`. If the answer has a key (an existing reference matched, or the marker was already attached), use it and stop.
-3. If there are candidates, the producer decides: `attach` to one, or `mint`. The CLI asks a person; an agent follows its rule (design
-   section 9); pr-gate's lifecycle mints, because a finding already has its own identity (Q12).
-4. `mint`. Then file the GitHub issue, carrying both marks, *unless* the observation already names one.
-5. `link { key, reference: gh#N, rel: "same", marker, expect }`, the issue's identity reference, as the key's primary GitHub record.
+2. `observe`. If the answer has a key (an existing reference matched, or the marker was already attached or minted), take it and go to
+   step 4.
+3. With no key and no candidates, `mint`. With candidates, the producer decides: `attach` to one, or `mint`. The CLI asks a person; an
+   agent follows its rule (design section 9); pr-gate's lifecycle mints, because a finding already has its own identity (Q12). Either way
+   the observation now has a key.
+4. **File only what the key lacks.** If the key already has a primary GitHub issue (section 7.5), file nothing: an attached observation
+   reuses that issue, and the TODO's REF names it. An issue the observation itself names stays its reference and is never linked as a
+   second primary issue. Otherwise (a newly minted key, or a key a correction left without one) file the GitHub issue, carrying both
+   marks, *unless* the observation already names one.
+5. Only when step 4 filed an issue or took the one the observation names: `link { key, reference: gh#N, rel: "same", marker, expect }`,
+   the issue's identity reference, as the key's primary GitHub record.
 
 Each step is journalled before the next. A crash between 4 and 5 is recovered by the exact-marker search of design section 5 step 2 (which
 lists recent labelled issues as well, to cover search-index lag), so the retry links the issue it finds instead of filing again.
@@ -410,6 +416,9 @@ Each has a recommendation; none is decided here.
 | Q12 | **pr-gate's per-lifecycle filing ledger** once item 1.3 files through the ledger. | Keep it as the marker source; retire it. | **Keep it.** Its key is the finding's marker, and `fileDone`'s result gains the ledger key. Policy stays in pr-gate. |
 | Q13 | **Which relay hosts it first.** | The development deploy `pr-lifecycle-relay-dev`; a new production deploy. | **The development deploy**, after Adam confirms (R108); the deployed revision is recorded beside it, since today's deploy is a one-version upload from 2026-11-13. |
 | Q14 | **Who owes the filing a correction leaves** (section 7.5), such as the GitHub issue for a key made by `split`. | (a) The principal that made the correction files it in the same session. (b) The marker's producer, on its next sync. (c) Anyone with `operate`, from `list { needs: "github" }`, with the one-primary-issue rule settling races. | **(a), with (c) as the sweep.** The corrector has just read both findings and knows why they differ; (b) can wait forever on a producer that has gone; (c) alone makes every sync a filer. For pr-gate, whether the continuation advances its own filing `attempt` is pr-gate's choice (item 1.3); the ledger marker stays the first one either way. |
+| Q15 | **Does `addRef` enforce section 7.1?** `addRef` is unguarded (section 7.5) and its references travel with the observation, so adding `rel: "same"` `gh:owner/repo#12` to an observation attached to `relay:2`, while `relay:1` holds it, gives two keys one identity reference, and every later look-up of it answers a merge `409`. | (a) Yes: in the same step as the write, a `same` reference already held by another key answers `409` naming that key, as `link` does, and nothing is written. (b) No: record it, and let look-up report the conflict later. | **(a).** Identity uniqueness is what makes look-up and echo handling deterministic; (b) lets one write poison every later mint that cites the reference. A pending observation stays unchecked until `mint`, whose look-up already handles two keys. |
+| Q16 | **Where does the journal live in a linked worktree?** `.git` is a file there, so section 4.1's `.git/td2do/pending/` must mean one of two git dirs. | (a) Each worktree's own git dir (`git rev-parse --git-dir`). (b) The shared common git dir (`git rev-parse --git-common-dir`). | **(b)**, so `td2do sync` in any worktree replays a submission whose worktree is gone. It needs two things: a per-marker lock file, so two worktrees never replay one entry at once (the exact-marker search alone cannot stop two concurrent GitHub filings); and the entry records its worktree path, so a replay elsewhere finishes the ledger and GitHub steps but rewrites the TODO only in that worktree. |
+| Q17 | **How is the `relay:` claim-ref namespace reserved?** `WorkBoard` takes any ref matching `REF` (`work.ts`), so a client can claim `relay:1` before the ledger mints it, and that claim is then indistinguishable from the lease on the new key. Section 5's "does not collide" holds for today's refs; nothing enforces it. | (a) The relay reserves it: `claim` on a `relay:` ref asks the ledger object and refuses one that is not a live, unmerged key. This is Q11 (b), extended to unminted keys. (b) No relay change: td2do clients claim only keys the ledger has resolved (Q11 (a)), and a squatted claim is reported as such. | **(a)**, which reverses Q11's recommendation for 1.2. Section 9 gains a case either way: a claim on `relay:1` taken before any mint, which the minted key must not inherit (refused under (a); reported, not trusted, under (b)). It is a relay change, so it lands in pr-gate under R108. |
 
 ## 11. Who owns what
 
