@@ -145,8 +145,9 @@ person in the web UI, or filed by a client in a repo not yet on the ledger.
 1. Journal the marker and observation (section 4.1).
 2. `observe`. If the answer has a key (an existing reference matched, or the marker was already attached or minted), take it and go to
    step 4.
-3. If there are candidates, the producer decides: `attach` to one, or `mint`. The CLI asks a person; an agent follows its rule (design
-   section 9); pr-gate's lifecycle mints, because a finding already has its own identity (Q12). Either way the observation now has a key.
+3. With no key and no candidates, `mint`. With candidates, the producer decides: `attach` to one, or `mint`. The CLI asks a person; an
+   agent follows its rule (design section 9); pr-gate's lifecycle mints, because a finding already has its own identity (Q12). Either way
+   the observation now has a key.
 4. **File only what the key lacks.** If the key already has a primary GitHub issue (section 7.5), file nothing: an attached observation
    reuses that issue, and the TODO's REF names it. An issue the observation itself names stays its reference and is never linked as a
    second primary issue. Otherwise (a newly minted key, or a key a correction left without one) file the GitHub issue, carrying both
